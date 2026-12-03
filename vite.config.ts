@@ -1,4 +1,4 @@
-﻿import { defineConfig } from 'vite'
+import { defineConfig } from 'vite'
 import react from '@vitejs/plugin-react'
 
 // https://vite.dev/config/
@@ -10,11 +10,11 @@ export default defineConfig({
     port: 5174,
     proxy: {
       '/api': {
-        target: 'https://swampland-situated-barbell.ngrok-free.dev',
+        target: 'https://e3-tab-backend.vercel.app',
         changeOrigin: true,
       },
       '/images': {
-        target: 'https://swampland-situated-barbell.ngrok-free.dev',
+        target: 'https://e3-tab-backend.vercel.app',
         changeOrigin: true,
       }
     }

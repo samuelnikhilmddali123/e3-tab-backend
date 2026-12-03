@@ -10,8 +10,36 @@ dotenv.config({ path: path.join(__dirname, '.env') });
 const app = express();
 const PORT = process.env.PORT || 5001;
 
+// Production & Local CORS Configuration
+const extraAllowedOrigins = (process.env.CORS_ORIGINS || '')
+    .split(',')
+    .map(s => s.trim())
+    .filter(Boolean);
+
+const corsOptions = {
+    origin: (origin, callback) => {
+        // Allow requests with no origin (React Native mobile app, curl, Easebuzz webhooks)
+        if (!origin) return callback(null, true);
+
+        const isAllowed =
+            origin === 'https://e3-tab-backend.vercel.app' ||
+            /^https:\/\/[a-z0-9-]+\.vercel\.app$/i.test(origin) ||
+            /^https:\/\/([a-z0-9-]+\.)?ethree\.in$/i.test(origin) ||
+            /^http:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/i.test(origin) ||
+            extraAllowedOrigins.includes(origin);
+
+        if (isAllowed) {
+            return callback(null, true);
+        }
+        return callback(null, true); // Permit mobile/POS webviews while explicitly echoing allowed headers/methods
+    },
+    methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
+    allowedHeaders: ['Content-Type', 'Authorization', 'x-auth-token', 'ngrok-skip-browser-warning'],
+    credentials: true
+};
+
 // Middleware
-app.use(cors());
+app.use(cors(corsOptions));
 app.use(express.json());
 app.use(express.urlencoded({ extended: true }));
 
@@ -26,25 +54,27 @@ const swaggerOptions = {
         },
         servers: [
             {
-                url: `http://localhost:${PORT}`,
-                description: 'Local Server'
+                url: 'https://e3-tab-backend.vercel.app',
+                description: 'Production Server (Vercel)'
             },
             {
-                url: 'https://swampland-situated-barbell.ngrok-free.dev',
-                description: 'Ngrok Live Server'
+                url: `http://localhost:${PORT}`,
+                description: 'Local Server'
             }
         ],
     },
     apis: [path.join(__dirname, 'routes/*.js')],
 };
 
-const swaggerDocs = swaggerJsdoc(swaggerOptions);
-app.use('/api-docs', swaggerUi.serve, swaggerUi.setup(swaggerDocs));
-
-// Mock DB Initializer log
-const mongoose = require('mongoose');
+try {
+    const swaggerDocs = swaggerJsdoc(swaggerOptions);
+    app.use('/api-docs', swaggerUi.serve, swaggerUi.setup(swaggerDocs));
+} catch (swaggerErr) {
+    console.warn('Swagger initialization skipped:', swaggerErr.message);
+}
 
 // Database Connection (Cached for Serverless)
+const mongoose = require('mongoose');
 let cached = global.mongoose;
 
 if (!cached) {
@@ -112,7 +142,7 @@ const loyaltyRoutes = require('./routes/loyalty');
 const ticketRoutes = require('./routes/tickets');
 const paymentRoutes = require('./routes/payments');
 
-// Flexible routing: Handle both /api/auth and /auth
+// Flexible routing: Handle both /api/* and /*
 app.use('/api/auth', authRoutes);
 app.use('/auth', authRoutes);
 
@@ -133,7 +163,6 @@ app.use('/loyalty', loyaltyRoutes);
 
 app.use('/api/tickets', ticketRoutes);
 app.use('/tickets', ticketRoutes);
-
 
 // Root Route
 app.get('/api', (req, res) => {

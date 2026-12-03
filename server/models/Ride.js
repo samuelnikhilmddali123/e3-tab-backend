@@ -25,6 +25,7 @@ const rideSchema = new mongoose.Schema({
         default: 'completed' 
     },
     paymentGateway: { type: String, default: 'easebuzz' },
+    callbackUrl: { type: String },
     udf1: { type: String },
     udf2: { type: String },
     udf3: { type: String },

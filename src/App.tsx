@@ -5,6 +5,7 @@ import axios from 'axios';
 import POS from './pages/POS';
 import Login from './pages/Login';
 import AdminDashboard from './pages/AdminDashboard';
+import Accounts from './pages/Accounts';
 import RideManagement from './pages/RideManagement';
 import PaymentSuccess from './pages/PaymentSuccess';
 import PaymentFailure from './pages/PaymentFailure';
@@ -17,11 +18,6 @@ axios.interceptors.request.use(
       config.headers.Authorization = `Bearer ${token}`;
       config.headers['x-auth-token'] = token;
     }
-    // Bypass ngrok browser warning using Query Parameter globally
-    config.params = {
-      ...config.params,
-      'ngrok-skip-browser-warning': '1'
-    };
     return config;
   },
   (error) => Promise.reject(error)
@@ -50,14 +46,17 @@ function PrivateRoute({ children, role }: { children: React.ReactNode, role?: st
     return <Navigate to="/login" replace />;
   }
 
-  if (role && user.role !== role) {
-    if (user.role === 'admin') return <Navigate to="/admin" replace />;
+  const isAdminUser = user.role === 'admin' || user.role === 'superadmin';
+  const hasRequiredRole = !role || (role === 'admin' ? isAdminUser : user.role === role);
+
+  if (!hasRequiredRole) {
+    if (isAdminUser) return <Navigate to="/admin" replace />;
     return <Navigate to="/pos" replace />;
   }
 
-  // Special Case: Block Admin and Verify from POS
-  if (!role && window.location.hash.includes('/pos')) {
-    if (user.role === 'admin') return <Navigate to="/admin" replace />;
+  // Block Admin/Superadmin from POS route
+  if (!role && window.location.hash.includes('/pos') && isAdminUser) {
+    return <Navigate to="/admin" replace />;
   }
 
   return children;
@@ -87,6 +86,15 @@ function App() {
         />
 
         <Route
+          path="/accounts"
+          element={
+            <PrivateRoute role="admin">
+              <Accounts />
+            </PrivateRoute>
+          }
+        />
+
+        <Route
           path="/admin/rides"
           element={
             <PrivateRoute role="admin">
@@ -100,12 +108,12 @@ function App() {
           localStorage.getItem('token')
             ? (() => {
               const user = JSON.parse(localStorage.getItem('user') || '{}');
-              if (user.role === 'admin') return <Navigate to="/admin" replace />;
-              if (user.role === 'admin') return <Navigate to="/admin" replace />;
+              if (user.role === 'admin' || user.role === 'superadmin') return <Navigate to="/admin" replace />;
               return <Navigate to="/pos" replace />;
             })()
             : <Navigate to="/login" replace />
         } />
+        <Route path="*" element={<Navigate to="/" replace />} />
       </Routes>
     </Router>
   );

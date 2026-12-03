@@ -12,7 +12,8 @@ const getBaseUrl = (req) => {
     return (
         process.env.PUBLIC_BASE_URL ||
         process.env.NGROK_URL ||
-        'https://swampland-situated-barbell.ngrok-free.dev'
+        (req && req.get && req.get('host') ? `${req.protocol}://${req.get('host')}` : '') ||
+        'https://e3-tab-backend.vercel.app'
     );
 };
 

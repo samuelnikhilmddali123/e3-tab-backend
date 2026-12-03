@@ -16,10 +16,29 @@ const getBaseUrl = (req) => {
     return (
         process.env.PUBLIC_BASE_URL ||
         process.env.NGROK_URL ||
-        `${req.protocol}://${req.get('host')}` ||
-        'https://swampland-situated-barbell.ngrok-free.dev'
+        (req && req.get && req.get('host') ? `${req.protocol}://${req.get('host')}` : '') ||
+        'https://e3-tab-backend.vercel.app'
     );
 };
+
+/**
+ * Safely append a query parameter to a URL string without breaking hash fragments.
+ */
+function appendQueryParam(urlStr, key, value) {
+    if (!urlStr || value === undefined || value === null || value === '') return urlStr;
+    try {
+        const parsed = new URL(urlStr);
+        if (!parsed.searchParams.has(key)) {
+            parsed.searchParams.set(key, String(value));
+        }
+        return parsed.toString();
+    } catch {
+        const [base, hashPart] = String(urlStr).split('#');
+        const sep = base.includes('?') ? '&' : '?';
+        const updated = `${base}${sep}${encodeURIComponent(key)}=${encodeURIComponent(String(value))}`;
+        return hashPart !== undefined ? `${updated}#${hashPart}` : updated;
+    }
+}
 
 /**
  * Helper to get configured Merchant UPI details
@@ -136,6 +155,9 @@ const handleInitiatePayment = async (req, res) => {
             rawInfo,
             surl,
             furl,
+            callback_url,
+            callbackUrl,
+            returnUrl,
             udf1,
             udf2,
             udf3,
@@ -219,6 +241,11 @@ const handleInitiatePayment = async (req, res) => {
 
         // 3. Generate unique transaction reference (txnid)
         const finalTxnId = req.body.txnid || `RIDE-${Date.now()}-${crypto.randomBytes(3).toString('hex').toUpperCase()}`;
+        const resolvedCallbackUrl = callback_url || callbackUrl || '';
+
+        if (!existingRide && req.body.txnid) {
+            existingRide = await findRide(finalTxnId);
+        }
 
         // 4. Update or create the ride record in the database with txnid and pending payment status
         if (existingRide) {
@@ -227,6 +254,7 @@ const handleInitiatePayment = async (req, res) => {
             existingRide.fare = payableAmount;
             existingRide.amount = payableAmount;
             existingRide.paymentGateway = 'easebuzz';
+            if (resolvedCallbackUrl) existingRide.callbackUrl = resolvedCallbackUrl;
             if (rideId) existingRide.udf1 = String(rideId);
             await existingRide.save();
         } else {
@@ -244,6 +272,7 @@ const handleInitiatePayment = async (req, res) => {
                 paymentStatus: 'pending',
                 rideStatus: 'requested',
                 paymentGateway: 'easebuzz',
+                callbackUrl: resolvedCallbackUrl || undefined,
                 udf1: rideId ? String(rideId) : finalTxnId
             });
         }
@@ -256,10 +285,27 @@ const handleInitiatePayment = async (req, res) => {
             await existingOrder.save();
         }
 
-        // 5. Set surl and furl to backend callback endpoint (as requested)
+        // 5. Set surl and furl to backend callback endpoint (preserving callback_url / returnUrl)
         const baseUrl = getBaseUrl(req);
-        const finalSurl = surl || `${baseUrl}/api/payments/response?status=success`;
-        const finalFurl = furl || `${baseUrl}/api/payments/response?status=failure`;
+        let finalSurl = surl || `${baseUrl}/api/payments/response?status=success`;
+        let finalFurl = furl || `${baseUrl}/api/payments/response?status=failure`;
+
+        if (resolvedCallbackUrl) {
+            if (finalSurl.includes('/api/payments/response') || finalSurl.includes('/api/payments/callback')) {
+                finalSurl = appendQueryParam(finalSurl, 'callback_url', resolvedCallbackUrl);
+            }
+            if (finalFurl.includes('/api/payments/response') || finalFurl.includes('/api/payments/callback')) {
+                finalFurl = appendQueryParam(finalFurl, 'callback_url', resolvedCallbackUrl);
+            }
+        }
+        if (returnUrl) {
+            if (finalSurl.includes('/api/payments/response') || finalSurl.includes('/api/payments/callback')) {
+                finalSurl = appendQueryParam(finalSurl, 'returnUrl', returnUrl);
+            }
+            if (finalFurl.includes('/api/payments/response') || finalFurl.includes('/api/payments/callback')) {
+                finalFurl = appendQueryParam(finalFurl, 'returnUrl', returnUrl);
+            }
+        }
 
         // 6. Initiate Live Production Easebuzz Payment Session
         try {
@@ -280,12 +326,12 @@ const handleInitiatePayment = async (req, res) => {
                 udf5: udf5 || ''
             });
 
-            // Return official response structure required by mobile app:
-            // { status: 1, success: true, payment_url: https://pay.easebuzz.in/pay/${access_key}, access_key: access_key, txnid: txnid }
+            // Return official response structure required by mobile app & web POS:
             return res.json({
                 status: 1,
                 success: true,
                 payment_url: easebuzzRes.payment_url,
+                url: easebuzzRes.payment_url,
                 access_key: easebuzzRes.access_key,
                 txnid: finalTxnId
             });
@@ -342,10 +388,12 @@ const handleStatusVerification = async (req, res) => {
         // If txnid not given directly, lookup ride/order by reference
         let ride = null;
         let order = null;
+        let ticket = null;
 
         if (txnid) {
             ride = await findRide(txnid);
             order = await findOrder(txnid);
+            ticket = await Ticket.findOne({ id: txnid });
         } else if (rideRef) {
             ride = await findRide(rideRef);
             if (ride && ride.txnid) {
@@ -356,18 +404,26 @@ const handleStatusVerification = async (req, res) => {
                     txnid = order.txnid;
                 }
             }
+            if (txnid) {
+                ticket = await Ticket.findOne({ id: txnid });
+            }
         }
 
         if (!txnid) {
             return res.status(400).json({
-                status: 'failure',
+                status: 'failed',
+                isPaid: false,
                 message: 'txnid is required for verification'
             });
         }
 
         // 1. If already marked as paid in local database, return success immediately
-        const alreadyPaid = (ride && ride.paymentStatus === 'paid') || (order && order.paymentStatus === 'paid');
-        const dbAmount = (ride ? (ride.fare || ride.amount) : (order ? order.totalAmount : 0)) || 0;
+        const alreadyPaid =
+            (ride && ride.paymentStatus === 'paid') ||
+            (order && order.paymentStatus === 'paid') ||
+            (ticket && ticket.paymentMode === 'upi' && (ticket.status === 'valid' || ticket.status === 'used'));
+        const dbAmount =
+            (ride ? (ride.fare || ride.amount) : (order ? order.totalAmount : (ticket ? ticket.amount : 0))) || 0;
 
         if (alreadyPaid) {
             return res.json({
@@ -378,12 +434,25 @@ const handleStatusVerification = async (req, res) => {
             });
         }
 
+        const alreadyFailed =
+            (ride && (ride.paymentStatus === 'failed' || ride.paymentStatus === 'cancelled')) ||
+            (order && order.paymentStatus === 'failed');
+
+        if (alreadyFailed) {
+            return res.json({
+                status: 'failed',
+                txnid,
+                amount: parseFloat(dbAmount).toFixed(2),
+                isPaid: false
+            });
+        }
+
         // 2. Query Easebuzz Transaction API to verify live state
         try {
             const verifyResult = await easebuzzService.retrieveTransactionStatus(txnid);
 
             if (verifyResult.isPaid) {
-                // Update existing ride and order in database to paid
+                // Update existing ride, order, and ticket in database to paid
                 await syncPaymentStatus({
                     txnid,
                     status: 'success',
@@ -406,7 +475,7 @@ const handleStatusVerification = async (req, res) => {
                 });
 
                 return res.json({
-                    status: 'failure',
+                    status: 'failed',
                     txnid,
                     amount: parseFloat(verifyResult.amount || dbAmount).toFixed(2),
                     isPaid: false
@@ -425,7 +494,7 @@ const handleStatusVerification = async (req, res) => {
             // Fallback to local DB state
             const currentStatus = (ride?.paymentStatus || order?.paymentStatus || 'pending');
             return res.json({
-                status: currentStatus === 'paid' ? 'success' : (currentStatus === 'failed' ? 'failure' : 'pending'),
+                status: currentStatus === 'paid' ? 'success' : (currentStatus === 'failed' ? 'failed' : 'pending'),
                 txnid,
                 amount: parseFloat(dbAmount).toFixed(2),
                 isPaid: currentStatus === 'paid'
@@ -433,7 +502,7 @@ const handleStatusVerification = async (req, res) => {
         }
     } catch (err) {
         console.error('[STATUS VERIFY ERROR]', err);
-        res.status(500).json({ status: 'failure', message: err.message });
+        res.status(500).json({ status: 'failed', isPaid: false, message: err.message });
     }
 };
 
@@ -529,37 +598,94 @@ router.post('/s2s', handleS2SWebhook);
  */
 const handleBrowserCallback = async (req, res) => {
     try {
-        const data = req.method === 'POST' ? req.body : req.query;
+        const data = req.method === 'POST' ? (req.body || {}) : (req.query || {});
         const txnid = data.txnid || data.txnId || req.query.txnid || data.orderId || req.query.orderId;
-        const status = String(data.status || req.query.status || '').toLowerCase();
-        const easebuzzid = data.easebuzzid || data.easepayid || req.query.easepayid || req.query.easebuzzid || '';
-        const isSuccess = status === 'success' || status === 'paid';
+        const rawStatus = String(data.status || req.query.status || '').toLowerCase();
+        let easebuzzid = data.easebuzzid || data.easepayid || req.query.easepayid || req.query.easebuzzid || '';
+        let amount = data.amount || req.query.amount;
 
-        console.log(`[PAYMENT RESPONSE] Method: ${req.method}, txnid: ${txnid}, status: ${status}, easebuzzid: ${easebuzzid}`);
+        const existingRide = txnid ? await findRide(txnid) : null;
+        let isSuccess = rawStatus === 'success' || rawStatus === 'paid';
+        let isVerified = false;
+
+        console.log(`[PAYMENT RESPONSE] Method: ${req.method}, txnid: ${txnid}, status: ${rawStatus}, easebuzzid: ${easebuzzid}, hasHash: ${Boolean(data.hash)}`);
+
+        const key = process.env.EASEBUZZ_KEY;
+        const salt = process.env.EASEBUZZ_SALT;
+
+        if (data.hash) {
+            // Cryptographically verify Easebuzz reverse SHA-512 signature
+            const hashMatches = easebuzzService.verifyReverseHash(data, key, salt);
+            if (!hashMatches && key !== 'your_production_merchant_key') {
+                console.warn(`[PAYMENT RESPONSE] Invalid reverse SHA-512 hash for txnid: ${txnid}`);
+                isSuccess = false;
+                isVerified = false;
+            } else {
+                isVerified = true;
+            }
+        } else if (txnid && isSuccess) {
+            // No hash provided (e.g. GET redirect): verify via DB or Easebuzz retrieve API before marking paid
+            if (existingRide && existingRide.paymentStatus === 'paid') {
+                isVerified = true;
+                easebuzzid = easebuzzid || existingRide.easepayid || '';
+                amount = amount || existingRide.amount || existingRide.fare;
+            } else {
+                try {
+                    const liveCheck = await easebuzzService.retrieveTransactionStatus(txnid);
+                    isSuccess = Boolean(liveCheck.isPaid);
+                    isVerified = true;
+                    easebuzzid = easebuzzid || liveCheck.easepayid || '';
+                    amount = amount || liveCheck.amount;
+                } catch (verifyErr) {
+                    console.warn(`[PAYMENT RESPONSE] Live retrieve verification failed for ${txnid}:`, verifyErr.message);
+                    isSuccess = false;
+                }
+            }
+        } else {
+            isVerified = true;
+        }
 
         // 1. Update Database / Payment Status Immediately
-        if (isSuccess && txnid) {
+        if (txnid && isVerified && isSuccess) {
             await syncPaymentStatus({
                 txnid,
                 status: 'success',
                 easepayid: easebuzzid,
-                amount: data.amount
+                amount
             });
-            console.log(`[PAYMENT RESPONSE] txnid ${txnid} marked as PAID in database.`);
-        } else if (txnid && (status === 'failure' || status === 'usercancelled')) {
+            console.log(`[PAYMENT RESPONSE] txnid ${txnid} verified and marked as PAID in database.`);
+        } else if (txnid && (rawStatus === 'failure' || rawStatus === 'usercancelled' || !isSuccess)) {
             await syncPaymentStatus({
                 txnid,
                 status: 'failed',
                 easepayid: easebuzzid,
-                amount: data.amount
+                amount
             });
             console.log(`[PAYMENT RESPONSE] txnid ${txnid} marked as FAILED in database.`);
         }
 
-        const appCallbackUrl = `yourrideapp://payment/callback?status=${isSuccess ? 'success' : 'failure'}&txnid=${txnid || ''}&easebuzzid=${easebuzzid}`;
-        const androidIntentUrl = `intent://payment/callback?status=${isSuccess ? 'success' : 'failure'}&txnid=${txnid || ''}&easebuzzid=${easebuzzid}#Intent;scheme=yourrideapp;package=com.tab;end;`;
+        // 2. Resolve Redirect Target: callback_url (mobile app) -> returnUrl (web POS) -> default app scheme
+        const requestedCallbackUrl = req.query.callback_url || req.body?.callback_url || req.query.callbackUrl || req.body?.callbackUrl || existingRide?.callbackUrl;
+        const requestedReturnUrl = req.query.returnUrl || req.body?.returnUrl;
+        const statusParam = isSuccess ? 'success' : 'failure';
 
-        // 2. Return HTML with Auto-Redirect + Android Intent + Tap Button
+        if (!requestedCallbackUrl && requestedReturnUrl && /^https?:\/\//i.test(String(requestedReturnUrl))) {
+            let webTarget = appendQueryParam(requestedReturnUrl, 'status', statusParam);
+            if (txnid) webTarget = appendQueryParam(webTarget, 'txnid', txnid);
+            return res.redirect(302, webTarget);
+        }
+
+        const baseAppCallback = requestedCallbackUrl || process.env.APP_CALLBACK_SCHEME || 'yourrideapp://payment/callback';
+        let appCallbackUrl = appendQueryParam(baseAppCallback, 'status', statusParam);
+        if (txnid) appCallbackUrl = appendQueryParam(appCallbackUrl, 'txnid', txnid);
+        if (easebuzzid) appCallbackUrl = appendQueryParam(appCallbackUrl, 'easebuzzid', easebuzzid);
+
+        const schemeMatch = String(baseAppCallback).match(/^([a-zA-Z][a-zA-Z0-9+.-]*):\/\//);
+        const schemeName = schemeMatch ? schemeMatch[1] : 'yourrideapp';
+        const androidIntentUrl = appCallbackUrl.replace(/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//, 'intent://') +
+            `#Intent;scheme=${schemeName};package=com.tab;end;`;
+
+        // 3. Return HTML with Auto-Redirect + Android Intent + Tap Button
         return res.status(200).send(`<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -625,24 +751,22 @@ const handleBrowserCallback = async (req, res) => {
     <h1>${isSuccess ? 'Payment Successful!' : 'Payment Cancelled'}</h1>
     <p>${isSuccess ? 'Returning to POS app and printing tickets...' : 'Returning to checkout screen...'}</p>
     
-    <a id="returnBtn" class="btn" href="${androidIntentUrl}">
+    <a id="returnBtn" class="btn" href="${appCallbackUrl}">
       ${isSuccess ? 'Tap to Return & Print Ticket' : 'Tap to Return to POS'}
     </a>
     <div class="txn">Txn ID: ${txnid || 'N/A'}</div>
   </div>
   <script>
-    // Automatic redirect back to POS app via Custom Scheme & Intent
     function returnToApp() {
       try {
-        window.location.href = "${appCallbackUrl}";
+        window.location.href = ${JSON.stringify(appCallbackUrl)};
       } catch (e) {}
       setTimeout(function() {
         try {
-          window.location.href = "${androidIntentUrl}";
+          window.location.href = ${JSON.stringify(androidIntentUrl)};
         } catch (err) {}
-      }, 300);
+      }, 350);
     }
-    // Trigger immediately on page load
     returnToApp();
   </script>
 </body>
