@@ -3,7 +3,7 @@ import axios from 'axios';
 // Override the standard local API_URL with the public cloud API for all Admin actions
 import { API_URL } from '../api/config';
 import { useNavigate } from 'react-router-dom';
-import { Download, LogOut, RefreshCw, Receipt, Search, Trash2, AlertTriangle, BarChart3, List, Users, Printer, Tag, Check, CheckCircle2, AlertCircle, Radio, ExternalLink } from 'lucide-react';
+import { Download, LogOut, RefreshCw, Receipt, Search, Trash2, AlertTriangle, BarChart3, List, Users, Printer, Tag, Check, CheckCircle2, AlertCircle, Radio, ExternalLink, Calendar } from 'lucide-react';
 import { BluetoothPrinter } from '../api/BluetoothPrinter';
 import { PieChart, Pie, Cell, ResponsiveContainer, Tooltip, Legend } from 'recharts';
 
@@ -38,6 +38,13 @@ export default function AdminDashboard() {
     const [ticketStats, setTicketStats] = useState({ total: 0, revenue: 0, scanned: 0, pending: 0 });
     const [allRawTickets, setAllRawTickets] = useState<any[]>([]);
     const [showAllHistory, setShowAllHistory] = useState(false);
+    const getLocalDateStr = (d: Date = new Date()) => {
+        const year = d.getFullYear();
+        const month = String(d.getMonth() + 1).padStart(2, '0');
+        const day = String(d.getDate()).padStart(2, '0');
+        return `${year}-${month}-${day}`;
+    };
+    const [selectedDate, setSelectedDate] = useState<string>(() => getLocalDateStr());
 
     // Ticket Pricing & App Prompt State
     const [products, setProducts] = useState<any[]>([]);
@@ -193,16 +200,23 @@ export default function AdminDashboard() {
         }
     };
 
-    const fetchStats = async () => {
+    const fetchStats = async (dateOverride?: string, allHistoryOverride?: boolean) => {
         try {
             const user = JSON.parse(localStorage.getItem('user') || '{}');
             const posId = (user.role === 'superadmin' || user.role === 'admin') ? 'all' : (user.posId || 'pos1');
-            const response = await axios.get(`${API_URL}/api/tickets/stats?posId=${posId}`);
+            const isAllHistory = allHistoryOverride !== undefined ? allHistoryOverride : showAllHistory;
+            const targetDate = dateOverride !== undefined ? dateOverride : selectedDate;
+            const dateParams = (!isAllHistory && targetDate) ? `&startDate=${targetDate}&endDate=${targetDate}` : '';
+            const response = await axios.get(`${API_URL}/api/tickets/stats?posId=${posId}${dateParams}`);
             setTicketStats(response.data || { total: 0, revenue: 0, scanned: 0, pending: 0 });
         } catch (error) {
             console.error('Failed to fetch stats', error);
         }
     };
+
+    useEffect(() => {
+        fetchStats(selectedDate, showAllHistory);
+    }, [selectedDate, showAllHistory]);
 
     const fetchProducts = async () => {
         setLoadingProducts(true);
@@ -421,12 +435,13 @@ export default function AdminDashboard() {
     };
 
     const downloadCSV = () => {
-        if (tickets.length === 0) return;
+        const exportList = filteredTickets;
+        if (exportList.length === 0) return;
 
         const headers = ['Ticket ID', 'Date', 'Items Sold', 'Amount', 'Mobile', 'Payment Mode', 'Issued By'];
         const csvContent = [
             headers.join(','),
-            ...tickets.map(t => {
+            ...exportList.map(t => {
                 const date = new Date(t.createdAt).toLocaleDateString('en-IN', {
                     day: '2-digit',
                     month: '2-digit',
@@ -449,7 +464,7 @@ export default function AdminDashboard() {
         const link = document.createElement('a');
         const url = URL.createObjectURL(blob);
         link.setAttribute('href', url);
-        link.setAttribute('download', `sales_report_${new Date().toISOString().split('T')[0]}.csv`);
+        link.setAttribute('download', `sales_report_${showAllHistory ? 'all_history' : (selectedDate || todayStr)}.csv`);
         link.style.visibility = 'hidden';
         document.body.appendChild(link);
         link.click();
@@ -520,19 +535,28 @@ export default function AdminDashboard() {
     // Derived Stats
     const totalRevenue = tickets.reduce((sum, t) => sum + (t.amount || 0), 0);
 
-    // Calculate Today Stats in Frontend for accuracy
-    const todayStr = new Date().toLocaleDateString('en-CA');
-    const todayTickets = tickets.filter(t => {
-        const d = new Date(t.createdAt);
-        const year = d.getFullYear();
-        const month = String(d.getMonth() + 1).padStart(2, '0');
-        const day = String(d.getDate()).padStart(2, '0');
-        return `${year}-${month}-${day}` === todayStr;
-    });
+    // Calculate Today / Selected Date Stats in Frontend for accuracy
+    const todayStr = getLocalDateStr();
+    const activeDateStr = selectedDate || todayStr;
+    const isViewingToday = !showAllHistory && activeDateStr === todayStr;
+    const activeDateLabel = showAllHistory
+        ? 'TODAY'
+        : isViewingToday
+            ? 'TODAY'
+            : (() => {
+                const [y, m, d] = activeDateStr.split('-').map(Number);
+                return new Date(y, m - 1, d).toLocaleDateString('en-IN', {
+                    day: '2-digit',
+                    month: 'short',
+                    year: 'numeric'
+                }).toUpperCase();
+            })();
+
+    const selectedDateTickets = tickets.filter(t => getLocalDateStr(new Date(t.createdAt)) === activeDateStr);
 
     const calculatedTodayStats = {
-        revenue: todayTickets.reduce((sum, t) => sum + (t.amount || 0), 0),
-        total: todayTickets.length
+        revenue: selectedDateTickets.reduce((sum, t) => sum + (t.amount || 0), 0),
+        total: selectedDateTickets.length
     };
 
     // Filtered Tickets
@@ -541,13 +565,9 @@ export default function AdminDashboard() {
         const mobileMatch = t.mobile ? t.mobile.includes(searchTerm) : false;
         const userMatch = selectedUserSales ? t.createdBy === selectedUserSales : true;
         
-        // Date Match: Show only today by default, unless showAllHistory is true
-        const d = new Date(t.createdAt);
-        const year = d.getFullYear();
-        const month = String(d.getMonth() + 1).padStart(2, '0');
-        const day = String(d.getDate()).padStart(2, '0');
-        const tDateStr = `${year}-${month}-${day}`;
-        const dateMatch = showAllHistory ? true : (tDateStr === todayStr);
+        // Date Match: Show selected date (today by default), unless showAllHistory is true
+        const tDateStr = getLocalDateStr(new Date(t.createdAt));
+        const dateMatch = showAllHistory ? true : (tDateStr === activeDateStr);
 
         return (idMatch || mobileMatch) && userMatch && dateMatch;
     });
@@ -807,10 +827,10 @@ export default function AdminDashboard() {
                             <div className="p-3 bg-emerald-100 text-emerald-600 rounded-xl">
                                 <BarChart3 size={24} />
                             </div>
-                            <span className="text-xs font-bold text-emerald-600 bg-emerald-50 px-2.5 py-1 rounded-lg uppercase tracking-wider">TODAY</span>
+                            <span className="text-xs font-bold text-emerald-600 bg-emerald-50 px-2.5 py-1 rounded-lg uppercase tracking-wider">{activeDateLabel}</span>
                         </div>
                         <div className="space-y-1">
-                            <p className="text-xs font-bold text-slate-400 uppercase tracking-widest">Today Revenue</p>
+                            <p className="text-xs font-bold text-slate-400 uppercase tracking-widest">{activeDateLabel === 'TODAY' ? 'Today Revenue' : 'Date Revenue'}</p>
                             <h3 className="text-3xl font-black text-slate-900">₹{(calculatedTodayStats.revenue || 0).toLocaleString()}</h3>
                         </div>
                     </div>
@@ -821,7 +841,7 @@ export default function AdminDashboard() {
                             <div className="p-3 bg-blue-100 text-blue-600 rounded-xl">
                                 <Receipt size={24} />
                             </div>
-                            <span className="text-xs font-bold text-blue-600 bg-blue-50 px-2.5 py-1 rounded-lg uppercase tracking-wider">TODAY</span>
+                            <span className="text-xs font-bold text-blue-600 bg-blue-50 px-2.5 py-1 rounded-lg uppercase tracking-wider">{activeDateLabel}</span>
                         </div>
                         <div className="space-y-1">
                             <p className="text-xs font-bold text-slate-400 uppercase tracking-widest">Tickets Sold</p>
@@ -835,7 +855,7 @@ export default function AdminDashboard() {
                             <div className="p-3 bg-amber-100 text-amber-600 rounded-xl">
                                 <Search size={24} />
                             </div>
-                            <span className="text-xs font-bold text-amber-600 bg-amber-50 px-2.5 py-1 rounded-lg uppercase tracking-wider">TODAY</span>
+                            <span className="text-xs font-bold text-amber-600 bg-amber-50 px-2.5 py-1 rounded-lg uppercase tracking-wider">{activeDateLabel}</span>
                         </div>
                         <div className="flex justify-between items-end">
                             <div className="space-y-1">
@@ -1076,19 +1096,49 @@ export default function AdminDashboard() {
                             </div>
                         )}
 
-                        <div className="flex items-center gap-2 bg-slate-100 p-1 rounded-xl">
+                        <div className="flex items-center gap-2 bg-slate-100 p-1 rounded-xl flex-wrap justify-center">
                             <button
-                                onClick={() => setShowAllHistory(false)}
-                                className={`px-3 py-1.5 text-[10px] font-black uppercase tracking-widest rounded-lg transition-all ${!showAllHistory ? 'bg-white text-blue-600 shadow-sm' : 'text-slate-400'}`}
+                                onClick={() => {
+                                    setShowAllHistory(false);
+                                    setSelectedDate(todayStr);
+                                }}
+                                className={`px-3 py-1.5 text-[10px] font-black uppercase tracking-widest rounded-lg transition-all ${!showAllHistory && activeDateStr === todayStr ? 'bg-white text-blue-600 shadow-sm' : 'text-slate-400 hover:text-slate-600'}`}
                             >
                                 Today
                             </button>
                             <button
                                 onClick={() => setShowAllHistory(true)}
-                                className={`px-3 py-1.5 text-[10px] font-black uppercase tracking-widest rounded-lg transition-all ${showAllHistory ? 'bg-white text-blue-600 shadow-sm' : 'text-slate-400'}`}
+                                className={`px-3 py-1.5 text-[10px] font-black uppercase tracking-widest rounded-lg transition-all ${showAllHistory ? 'bg-white text-blue-600 shadow-sm' : 'text-slate-400 hover:text-slate-600'}`}
                             >
                                 History
                             </button>
+                            <div className="relative flex items-center">
+                                <Calendar
+                                    size={13}
+                                    className={`absolute left-2.5 pointer-events-none ${!showAllHistory && activeDateStr !== todayStr ? 'text-blue-600' : 'text-slate-400'}`}
+                                />
+                                <input
+                                    type="date"
+                                    value={showAllHistory ? '' : selectedDate}
+                                    max={todayStr}
+                                    onChange={(e) => {
+                                        const val = e.target.value;
+                                        if (val) {
+                                            setSelectedDate(val);
+                                            setShowAllHistory(false);
+                                        } else {
+                                            setShowAllHistory(true);
+                                        }
+                                    }}
+                                    title="Select date"
+                                    aria-label="Select date"
+                                    className={`pl-7 pr-2 py-1 text-[11px] font-bold rounded-lg border outline-none cursor-pointer transition-all ${
+                                        !showAllHistory && activeDateStr !== todayStr
+                                            ? 'bg-white text-blue-600 border-blue-300 shadow-sm ring-2 ring-blue-500/10'
+                                            : 'bg-white/70 text-slate-600 border-slate-200 hover:bg-white'
+                                    }`}
+                                />
+                            </div>
                         </div>
 
                         <div className="flex gap-2 w-full sm:w-auto justify-end">
